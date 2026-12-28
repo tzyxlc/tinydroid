@@ -156,7 +156,7 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
         let mut p = a;
         while p < m.end {
             let n = ((m.end - p) / 4096).min(4096);
-            if unsafe { libc::mincore(p as *mut _, n * 4096, inc.as_mut_ptr()) } != 0 { break; }
+            if unsafe { libc::mincore(p as *mut _, n * 4096, inc.as_mut_ptr() as *mut libc::c_char) } != 0 { break; }
             let mut run = 0;
             for i in 0..=n {
                 let zero = i < n && inc[i] & 1 != 0 && unsafe { std::slice::from_raw_parts((p + i * 4096) as *const u128, 256) }.iter().all(|v| *v == 0);
@@ -166,7 +166,7 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
         }
     } }
     drop(t);
-    if deep { unsafe { libc::malloc_trim(0); } crate::cold::settle(None); }
+    if deep { #[cfg(target_os = "linux")] unsafe { libc::malloc_trim(0); } crate::cold::settle(None); }
     (f, z, true)
 }
 
@@ -266,7 +266,7 @@ impl HostFs {
             if unsafe { libc::fstat(f.fd, &mut s) } != 0 || (s.st_dev as u64, s.st_ino as u64) != ino { continue; }
             unsafe {
                 let n = libc::open(CString::new(to).unwrap_or_default().as_ptr(), libc::fcntl(f.fd, libc::F_GETFL) & 3 | libc::O_CLOEXEC);
-                if n >= 0 { libc::dup3(n, f.fd, libc::O_CLOEXEC); libc::close(n); f.ram = ram; }
+                if n >= 0 { take_over(n, f.fd); libc::close(n); f.ram = ram; }
             }
         }
         if let Some(p) = shut { let _ = std::fs::set_permissions(to, p); }
@@ -360,7 +360,18 @@ fn memory(data: &str) -> Option<(String, u64)> {
     if !t.exists() { let mut b = [0u8; 8]; super::random(&mut b); let _ = std::fs::write(&t, format!("{:016x}", u64::from_le_bytes(b))); }
     let name = |d: &std::path::Path| format!("tinydroid-{me}-{:016x}", d.to_string_lossy().bytes().chain(std::fs::read(d.join(".ram")).unwrap_or_default()).fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3)));
     let mine = name(&data);
+    // how much memory the machine can spare: on Linux what is available, on a device of Apple a quarter of all of it
+    // (there is no `MemAvailable` there; the system keeps the rest for itself and for what it caches)
+    #[cfg(target_os = "linux")]
     let free = std::fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().split(' ').next()?.parse::<u64>().ok())? << 10;
+    #[cfg(not(target_os = "linux"))]
+    let free = {
+        let mut n = 0u64;
+        let mut size = std::mem::size_of::<u64>();
+        let k = std::ffi::CString::new("hw.memsize").ok()?;
+        if unsafe { libc::sysctlbyname(k.as_ptr(), &mut n as *mut u64 as *mut _, &mut size, std::ptr::null_mut(), 0) } != 0 { return None; }
+        n / 4
+    };
     for base in ["/dev/shm".to_string(), std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()] {
         let mut s: libc::statfs = unsafe { std::mem::zeroed() };
         if base.is_empty() || unsafe { libc::statfs(CString::new(base.as_str()).ok()?.as_ptr(), &mut s) } != 0 || s.f_type as u64 != 0x0102_1994 { continue; }
@@ -397,24 +408,53 @@ fn e(x: std::io::Error) -> i32 { x.raw_os_error().unwrap_or(5) }
 fn last() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(5) }
 /// What is in a directory. The C library would let the kernel write into its heap, which may be locked (see cold.rs).
 pub fn names(p: &str) -> Result<Vec<String>, i32> {
-    let fd = unsafe { libc::open(CString::new(p).map_err(|_| EINVAL)?.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if fd < 0 { return Err(last()); }
-    let mut v = vec![];
-    let mut b = [0u64; 512];
-    loop {
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, b.as_mut_ptr(), 4096) };
-        if n <= 0 { break; }
-        let d = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, n as usize) };
-        let mut i = 0;
-        while i + 19 < d.len() {
-            let l = u16::from_le_bytes([d[i + 16], d[i + 17]]) as usize;
-            let name = d[i + 19..i + l].split(|c| *c == 0).next().unwrap_or(&[]);
-            if name != b"." && name != b".." { v.push(String::from_utf8_lossy(name).into_owned()); }
-            i += l;
+    // on a device of Apple nothing is packed (page.rs says so), so the library may do it
+    #[cfg(not(target_os = "linux"))]
+    { return std::fs::read_dir(p).map(|d| d.flatten().filter_map(|e| e.file_name().to_str().map(|s| s.to_string())).collect()).map_err(e); }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = unsafe { libc::open(CString::new(p).map_err(|_| EINVAL)?.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd < 0 { return Err(last()); }
+        let mut v = vec![];
+        let mut b = [0u64; 512];
+        loop {
+            let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, b.as_mut_ptr(), 4096) };
+            if n <= 0 { break; }
+            let d = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, n as usize) };
+            let mut i = 0;
+            while i + 19 < d.len() {
+                let l = u16::from_le_bytes([d[i + 16], d[i + 17]]) as usize;
+                let name = d[i + 19..i + l].split(|c| *c == 0).next().unwrap_or(&[]);
+                if name != b"." && name != b".." { v.push(String::from_utf8_lossy(name).into_owned()); }
+                i += l;
+            }
         }
+        unsafe { libc::close(fd); }
+        Ok(v)
     }
-    unsafe { libc::close(fd); }
-    Ok(v)
+}
+// ---- the same through the C library of every system ----
+/// `n` becomes `to`, and goes with the program when it starts another one
+fn take_over(n: i32, to: i32) { unsafe { #[cfg(target_os = "linux")] { libc::dup3(n, to, libc::O_CLOEXEC); } #[cfg(not(target_os = "linux"))] { libc::dup2(n, to); libc::fcntl(to, libc::F_SETFD, libc::FD_CLOEXEC); } } }
+/// Where the C library keeps the number of the last error (its name is not the same everywhere)
+unsafe fn errno() -> *mut i32 { #[cfg(target_os = "linux")] { libc::__errno_location() } #[cfg(not(target_os = "linux"))] { libc::__error() } }
+/// The disk has these bytes (or as good as)
+unsafe fn sink(f: i32) { #[cfg(target_os = "linux")] { libc::fdatasync(f); } #[cfg(not(target_os = "linux"))] { libc::fsync(f); } }
+/// A start is enough; the rest comes afterwards
+unsafe fn rush(f: i32) { #[cfg(target_os = "linux")] { libc::sync_file_range(f, 0, 0, 2); } #[cfg(not(target_os = "linux"))] { let _ = f; } }
+/// Another size for a mapping, and where it goes. `at`: it has to be there. Linux moves it; here it is mapped anew and
+/// what there was is copied over.
+unsafe fn mover(a: usize, o: usize, n: usize, at: Option<usize>) -> *mut libc::c_void {
+    #[cfg(target_os = "linux")]
+    { match at { Some(t) => libc::mremap(a as *mut _, o, n, 3, t), None => libc::mremap(a as *mut _, o, n, 1) } }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let p = libc::mmap(at.map_or(std::ptr::null_mut(), |t| t as *mut libc::c_void), n, 3, 0x1002 | if at.is_some() { 0x10 } else { 0 }, -1, 0);
+        if p == libc::MAP_FAILED { return p; }
+        std::ptr::copy_nonoverlapping(a as *const u8, p as *mut u8, o.min(n));
+        if p as usize != a { libc::munmap(a as *mut _, o); }
+        p
+    }
 }
 impl Fs for HostFs {
     fn open(&mut self, path: &str, flags: i32, mode: u32) -> Result<u32, i32> {
@@ -428,7 +468,7 @@ impl Fs for HostFs {
         // creation flags are the same on every Linux, the rest is ours
         let f = (flags & (3 | O_CREAT | O_EXCL | O_TRUNC)) | libc::O_CLOEXEC;
         let (q, k) = (CString::new(p.clone()).map_err(|_| EINVAL)?, ahead::key(p.as_bytes()));
-        let fd = match ahead::open(k, q.as_bytes_with_nul(), [f as u32, (mode | 0o600) & most(path), 0], there.is_err() && flags & O_CREAT == 0, plain) { Ok(fd) => fd as i32, Err(ahead::LATER) => return Err(SOON), Err(e) => { unsafe { *libc::__errno_location() = e as i32; } -1 } };
+        let fd = match ahead::open(k, q.as_bytes_with_nul(), [f as u32, (mode | 0o600) & most(path), 0], there.is_err() && flags & O_CREAT == 0, plain) { Ok(fd) => fd as i32, Err(ahead::LATER) => return Err(SOON), Err(e) => { unsafe { *errno() = e as i32; } -1 } };
         if fd >= 0 { ahead::note(k, flags & (3 | O_CREAT) != 0); }
         if std::env::var("TINYDROID_FILES").is_ok() { println!("file {} {path} {}", if fd < 0 { "none" } else { "open" }, std::fs::metadata(&p).map_or(0, |m| m.len())); }
         if fd < 0 { return Err(last()); }
@@ -454,7 +494,7 @@ impl Fs for HostFs {
     fn fsync(&mut self, h: u32) {
         let Some(Some(f)) = self.fds.get(h as usize) else { return };
         if f.ram { return; }
-        if disk::safe() { unsafe { libc::fdatasync(f.fd); } return; }
+        if disk::safe() { unsafe { sink(f.fd); } return; }
         // what follows in the next seconds goes along
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(f.fd, &mut s) } != 0 { return; }
@@ -473,20 +513,20 @@ impl Fs for HostFs {
             if x.1 == 0 { x.1 = now + LATER; }
             if now < x.1 { return true; }
             // the disk is told to begin; nobody waits for it
-            unsafe { libc::sync_file_range(x.0, 0, 0, 2); libc::close(x.0); }
+            unsafe { rush(x.0); libc::close(x.0); }
             false
         });
     }
     fn fstat(&mut self, h: u32) -> Result<Stat, i32> {
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(self.fd(h)?, &mut s) } < 0 { return Err(last()); }
-        Ok(Stat { mode: s.st_mode, size: s.st_size as u64, mtime: s.st_mtime * 1000 + s.st_mtime_nsec / 1_000_000, ino: number(s.st_dev as u64, s.st_ino as u64), nlink: s.st_nlink as u32 })
+        Ok(Stat { mode: s.st_mode as u32, size: s.st_size as u64, mtime: s.st_mtime as i64 * 1000 + s.st_mtime_nsec as i64 / 1_000_000, ino: number(s.st_dev as u64, s.st_ino as u64), nlink: s.st_nlink as u32 })
     }
     fn stat(&mut self, path: &str, follow: bool) -> Result<Stat, i32> { self.letters(path, false); let p = self.real(path).0; (if follow || self.inside(&p) { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) }).map(|m| Self::st(&m)).map_err(e) }
     fn truncate(&mut self, h: u32, len: u64) -> Result<(), i32> {
         if unsafe { libc::ftruncate(self.fd(h)?, len as i64) } < 0 { Err(last()) } else { Ok(()) }
     }
-    fn sync(&mut self) { for (_, (d, _)) in std::mem::take(&mut self.later) { unsafe { libc::sync_file_range(d, 0, 0, 2); libc::close(d); } } }
+    fn sync(&mut self) { for (_, (d, _)) in std::mem::take(&mut self.later) { unsafe { rush(d); libc::close(d); } } }
     fn list(&mut self, path: &str) -> Result<Vec<String>, i32> { self.letters(path, true); let mut v = names(&self.real(path).0)?; if crate::vault::above(path) { v.retain(|n| !crate::vault::ours(&format!("{}/{n}", norm(path)))); } let pre = format!("{}/", norm(path)); v.extend(self.extra.keys().filter_map(|k| k.strip_prefix(&pre)).filter(|k| !k.contains('/')).map(|k| k.to_string())); if self.pc.is_some() && matches!(pre.as_str(), "/sdcard/" | "/storage/emulated/0/") { v.push("Computer".into()); } v.sort(); v.dedup(); Ok(v) }
     fn mkdir(&mut self, path: &str) -> Result<(), i32> { let (p, w) = self.real(path); if !w { return Err(30); } std::fs::DirBuilder::new().mode(most(path)).create(p).map_err(e) }
     fn remove(&mut self, path: &str, dir: Option<bool>) -> Result<(), i32> {
@@ -567,7 +607,7 @@ impl Fs for HostFs {
         crate::cold::whole(x, o);
         // in our own place there is never room behind a mapping: it moves to where there is
         let to = if mine && n > o && f & 1 != 0 { find(n) } else { None };
-        let p = match to { Some(t) => unsafe { libc::mremap(a as *mut _, o, n, 3, t) }, None => unsafe { libc::mremap(a as *mut _, o, n, f & 1) } };
+        let p = match to { Some(t) => unsafe { mover(x, o, n, Some(t)) }, None => unsafe { mover(x, o, n, None) } };
         if p == libc::MAP_FAILED { let e = last(); if let Some(t) = to { leave(t, n); } return Err(e); }
         let old = { let mut t = MAPS.lock().unwrap(); carve(&mut t, x, x + o) };
         let m = old.first().map(|x| x.1);
@@ -582,7 +622,7 @@ impl Fs for HostFs {
         crate::cold::whole(x, o);
         // what the packer has in its hands of the place where it goes would be dropped there after the move
         crate::cold::whole(t, n);
-        if unsafe { libc::mremap(x as *mut _, o, n, 3, t) } == libc::MAP_FAILED { return Err(last()); }
+        if unsafe { mover(x, o, n, Some(t)) } == libc::MAP_FAILED { return Err(last()); }
         crate::cold::gone(t, n);
         let m = { let mut k = MAPS.lock().unwrap(); carve(&mut k, x, x + o) }.first().map(|x| x.1);
         put(t, n, m);
@@ -609,7 +649,7 @@ impl Fs for HostFs {
     fn go_on(&mut self, now: u64) { crate::cold::go_on(now) }
     fn squeeze(&mut self, most: u64) -> u64 { crate::cold::squeeze(most) }
     fn cool(&mut self, now: u64, round: u64, java: usize, rest: bool, most: u64) { if round == 0 { crate::cold::relax() } else if round == u64::MAX { crate::cold::frames() } else { crate::cold::step(now, round, java, rest, most) } }
-    fn mapped(&mut self, a: u64, n: usize) -> bool { let s = a & !4095; let e = (a + n as u64 + 4095) & !4095; let mut v = vec![0u8; ((e - s) / 4096) as usize]; unsafe { libc::mincore(s as *mut _, (e - s) as usize, v.as_mut_ptr()) == 0 } }
+    fn mapped(&mut self, a: u64, n: usize) -> bool { let s = a & !4095; let e = (a + n as u64 + 4095) & !4095; let mut v = vec![0u8; ((e - s) / 4096) as usize]; unsafe { libc::mincore(s as *mut _, (e - s) as usize, v.as_mut_ptr() as *mut libc::c_char) == 0 } }
     fn space(&self) -> (u64, u64) {
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         if CString::new(self.data.as_str()).map_or(true, |p| unsafe { libc::statvfs(p.as_ptr(), &mut s) } != 0) { return (6 << 30, 16 << 30); }

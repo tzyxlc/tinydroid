@@ -97,14 +97,14 @@ extern "C" fn tick(_: i32, _i: *mut libc::siginfo_t, u: *mut std::ffi::c_void) {
     unsafe { let mut t: libc::timespec = std::mem::zeroed(); libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t); W[k] = (t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1000) as u32; }
     // in the middle of packing nothing of the heap may be touched, and who looks for the callers may do that
     #[cfg(target_arch = "x86_64")]
-    if crate::cold::mine() { #[allow(static_mut_refs)] unsafe { if let Some(s) = S.get_mut(k) { s[2] = (*(u as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize; s[3] = BY.load(Ordering::Relaxed); s[0] = 1; s[1] = 1; if k > 0 { P[k] = P[k - 1]; T[k] = T[k - 1]; } } } return; }
+    if crate::cold::mine() { #[allow(static_mut_refs)] unsafe { if let Some(s) = S.get_mut(k) { s[2] = ip_of(u); s[3] = BY.load(Ordering::Relaxed); s[0] = 1; s[1] = 1; if k > 0 { P[k] = P[k - 1]; T[k] = T[k - 1]; } } } return; }
     unsafe { let mut b = [std::ptr::null_mut(); DEEP]; let n = backtrace(b.as_mut_ptr(), DEEP as i32) as usize; #[allow(static_mut_refs)] if let Some(s) = S.get_mut(k) { for i in 0..n { s[i] = b[i] as usize; } } }
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let v = VM.load(Ordering::Relaxed);
         if !v.is_null() && !crate::cold::mine() { P[k] = (*v).ext.fw.pulse.cost.as_ref().map_or(0, |c| c.each.len() as u32); T[k] = if (*v).last == 0 { 1 } else { (*v).last }; }
         #[allow(static_mut_refs)]
-        if let (false, Some(m)) = (v.is_null() || crate::cold::mine(), M.get_mut(k)) { let g = &(*(u as *const libc::ucontext_t)).uc_mcontext.gregs; tinydroid_core::dj::chain(&*v, g[libc::REG_RIP as usize] as u64, g[libc::REG_RBX as usize] as u64, m); }
+        if let (false, Some(m)) = (v.is_null() || crate::cold::mine(), M.get_mut(k)) { tinydroid_core::dj::chain(&*v, ip_of(u) as u64, rbx_of(u) as u64, m); }
     }
 }
 /// Whoever came for a page that he may not use, while that is seen to: the only caller that `tick` can name then
@@ -112,7 +112,21 @@ static BY: AtomicUsize = AtomicUsize::new(0);
 pub struct By;
 impl Drop for By { fn drop(&mut self) { BY.store(0, Ordering::Relaxed); } }
 #[cfg(target_arch = "x86_64")]
-pub fn by(u: *mut std::ffi::c_void) -> Option<By> { if !TICKS.load(Ordering::Relaxed) { return None; } BY.store(unsafe { (*(u as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize }, Ordering::Relaxed); Some(By) }
+/// Where the program was when it was interrupted, and the register that `dj` asks for. Apple keeps the processor's
+/// state in a `mcontext` of its own, and on Apple Silicon there is no translator to tell about it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn ip_of(u: *mut std::ffi::c_void) -> usize { unsafe { (*(u as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize } }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rbx_of(u: *mut std::ffi::c_void) -> usize { unsafe { (*(u as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RBX as usize] as usize } }
+#[cfg(all(not(target_os = "linux"), target_arch = "x86_64"))]
+fn ip_of(u: *mut std::ffi::c_void) -> usize { unsafe { (*(*(u as *const libc::ucontext_t)).uc_mcontext).__ss.__rip as usize } }
+#[cfg(all(not(target_os = "linux"), target_arch = "x86_64"))]
+fn rbx_of(u: *mut std::ffi::c_void) -> usize { unsafe { (*(*(u as *const libc::ucontext_t)).uc_mcontext).__ss.__rbx as usize } }
+#[cfg(not(target_arch = "x86_64"))]
+fn ip_of(_u: *mut std::ffi::c_void) -> usize { 0 }
+#[cfg(not(target_arch = "x86_64"))]
+fn rbx_of(_u: *mut std::ffi::c_void) -> usize { 0 }
+pub fn by(u: *mut std::ffi::c_void) -> Option<By> { if !TICKS.load(Ordering::Relaxed) { return None; } BY.store(ip_of(u), Ordering::Relaxed); Some(By) }
 /// Take the place of the program four thousand times a second, as long as it works: one minute of that.
 pub fn cpu(on: bool, path: &str, java: &dyn Fn(u64) -> Option<String>) {
     unsafe {
@@ -131,7 +145,7 @@ pub fn cpu(on: bool, path: &str, java: &dyn Fn(u64) -> Option<String>) {
         }
         // (a timer of the kernel that looks at the work done comes only every four milliseconds)
         TICKS.store(on, Ordering::Relaxed);
-        if on { let me = libc::pthread_self(); let mut c = 0; libc::pthread_getcpuclockid(me, &mut c); WORK.store(0, Ordering::Relaxed); std::thread::spawn(move || { let (mut was, mut first) = (0, 0); while TICKS.load(Ordering::Relaxed) {
+        if on { let me = libc::pthread_self(); #[cfg(target_os = "linux")] let c = { let mut c = 0; libc::pthread_getcpuclockid(me, &mut c); c }; #[cfg(not(target_os = "linux"))] let c = { let _ = me; libc::CLOCK_THREAD_CPUTIME_ID }; WORK.store(0, Ordering::Relaxed); std::thread::spawn(move || { let (mut was, mut first) = (0, 0); while TICKS.load(Ordering::Relaxed) {
             libc::usleep(250);
             let mut t: libc::timespec = std::mem::zeroed();
             libc::clock_gettime(c, &mut t);
@@ -194,7 +208,7 @@ pub fn asked(a: usize, u: *mut std::ffi::c_void) {
     if k >= MAX { return; }
     IN.set(true);
     unsafe {
-        let ip = (*(u as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+        let ip = ip_of(u);
         P[k] = (place as u32) << 8 | state as u32;
         #[allow(static_mut_refs)]
         if let Some(s) = S.get_mut(k) {
